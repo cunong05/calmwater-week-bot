@@ -127,6 +127,33 @@ def target_fraction(score: float) -> float:
     return 0.02
 
 
+def realized_volatility(closes: list[float], window: int = 10) -> float:
+    """Daily-return stdev over the last `window` closes (0 if unknown).
+
+    MPPM at gamma=10 charges about five times variance, so a tape
+    that just got jumpy should be traded smaller even when its trend
+    still points up. The dampener below turns this reading into an
+    exposure multiplier.
+    """
+    clean = [c for c in closes if c and c > 0]
+    if len(clean) < window + 1:
+        return 0.0
+    returns = [clean[i] / clean[i - 1] - 1.0
+               for i in range(len(clean) - window, len(clean))]
+    mean = sum(returns) / len(returns)
+    variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+    return variance ** 0.5
+
+
+def volatility_dampener(volatility: float) -> float:
+    """Exposure multiplier: full size in calm tape, half when jumpy."""
+    if volatility <= 0.008:
+        return 1.0
+    if volatility <= 0.015:
+        return 0.75
+    return 0.5
+
+
 def pick_symbol(held_value: dict[str, float], target_usd: float) -> str:
     """Return the basket name furthest below its target weight."""
     worst_symbol = "SPY"
@@ -239,15 +266,17 @@ class Calmwater:
                 return bool(entry.get("open"))
         return False
 
-    def score(self) -> float:
+    def tape(self) -> tuple[float, float]:
+        """Return (trend score, realized volatility) from daily closes."""
         try:
             doc = self.public.request("GET", TREND_URL)
             result = doc["chart"]["result"][0]
             closes = result["indicators"]["quote"][0]["close"]
-            return trend_score([float(c) for c in closes if c is not None])
+            clean = [float(c) for c in closes if c is not None]
+            return trend_score(clean), realized_volatility(clean)
         except Exception as exc:  # feed down: smallest exposure
-            self.log(f"trend feed unavailable ({exc}); score=-1")
-            return -1.0
+            self.log(f"trend feed unavailable ({exc}); score=-1 vol=0")
+            return -1.0, 0.0
 
     def account_and_positions(self) -> tuple[dict, dict[str, dict]]:
         account = self.http.request("GET", f"{API_BASE}/v1/account")
@@ -350,14 +379,15 @@ class Calmwater:
         exposure = sum(float(p.get("market_value") or 0) for p in held.values())
         if exposure == 0 and held:
             exposure = float(account.get("long_market_value") or 0)
-        score = self.score()
-        fraction = target_fraction(score)
+        score, volatility = self.tape()
+        fraction = target_fraction(score) * volatility_dampener(volatility)
         if peak > 0 and equity < peak * (1.0 - PEAK_BRAKE):
             fraction /= 2.0
             self.log(f"peak brake: equity={equity:.2f} peak={peak:.2f}")
         target_usd = fraction * equity
         self.log(f"cycle equity={equity:.2f} exposure={exposure:.2f} "
-                 f"score={score:.4f} target={target_usd:.0f} "
+                 f"score={score:.4f} vol={volatility:.4f} "
+                 f"target={target_usd:.0f} "
                  f"counter={counter} held={sorted(held)}")
 
         # Hard floor: flatten once, then never open again this week.
@@ -401,6 +431,22 @@ class Calmwater:
             return True
         return self.place(state, self.buy_order(tag, symbol, notional))
 
+    def preview(self) -> int:
+        """Dry-run: read account, tape and state; place no orders."""
+        state = self.load_state()
+        account, positions = self.account_and_positions()
+        equity = self.equity_of(account)
+        score, volatility = self.tape()
+        fraction = target_fraction(score) * volatility_dampener(volatility)
+        self.log(f"preview handle=@{self.handle} equity={equity:.2f} "
+                 f"score={score:.4f} vol={volatility:.4f} "
+                 f"target_fraction={fraction:.3f} "
+                 f"target_usd={fraction * equity:.0f} "
+                 f"positions={sorted(positions)} "
+                 f"counter={state.get('counter', 0)} "
+                 f"commit8_set={bool(state.get('commit8'))}")
+        return 0
+
     def run(self, once: bool = False) -> int:
         self.log(f"Calmwater starting for @{self.handle}; "
                  f"{len(SESSIONS)} sessions, basket={sorted(BASKET)}")
@@ -427,12 +473,16 @@ def main(argv: list[str] | None = None) -> int:
                                                "calmwater.log"))
     parser.add_argument("--once", action="store_true",
                         help="run one cycle and exit")
+    parser.add_argument("--preview", action="store_true",
+                        help="dry-run: report equity/tape/target, no orders")
     args = parser.parse_args(argv)
     if not args.agent_file:
         print("set --agent-file or CALMWATER_AGENT_FILE", file=sys.stderr)
         return 2
     bot = Calmwater(Path(args.agent_file), Path(args.state_file),
                     Path(args.log_file))
+    if args.preview:
+        return bot.preview()
     return bot.run(once=args.once)
 
 

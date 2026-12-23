@@ -31,6 +31,9 @@ treats drawdown control as the strategy and return as a by-product.
 - Two drawdown brakes: equity 1.5% under the start flattens and
   stops new buys for the rest of the week; a 1.2% fall from the
   recorded peak halves the exposure target.
+- A volatility dampener reads 10-day realized SPY volatility and
+  scales the target to 75% or 50% when the tape gets jumpy, because
+  the scorer charges about five times variance.
 
 ## Layout
 

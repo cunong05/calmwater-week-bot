@@ -58,6 +58,23 @@ class TrendTests(unittest.TestCase):
         self.assertEqual(bot.target_fraction(-0.05), 0.02)
 
 
+class VolatilityTests(unittest.TestCase):
+    def test_flat_tape_has_no_volatility(self):
+        self.assertEqual(bot.realized_volatility([100.0] * 30), 0.0)
+        self.assertEqual(bot.volatility_dampener(0.0), 1.0)
+
+    def test_jumpy_tape_is_dampened(self):
+        closes = [100.0, 103.0] * 15
+        vol = bot.realized_volatility(closes)
+        self.assertGreater(vol, 0.015)
+        self.assertEqual(bot.volatility_dampener(vol), 0.5)
+
+    def test_dampener_bands(self):
+        self.assertEqual(bot.volatility_dampener(0.005), 1.0)
+        self.assertEqual(bot.volatility_dampener(0.012), 0.75)
+        self.assertEqual(bot.volatility_dampener(0.03), 0.5)
+
+
 class BasketTests(unittest.TestCase):
     def test_pick_most_underweight(self):
         held = {"SPY": 4000.0, "QQQ": 0.0, "AAPL": 0.0, "MSFT": 0.0}
